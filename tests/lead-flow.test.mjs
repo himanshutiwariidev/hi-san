@@ -407,6 +407,23 @@ test("a purchase the extension never reported on frees its daily-limit slot afte
   assert.equal(row.filter_reason, "Extension did not report a result");
 });
 
+test("the bot's health heartbeat is kept, so its history can be read later", async () => {
+  const session = await server.call("POST", `/extension/session?business_id=${business}`);
+  const installation = session.data.installation_id;
+  const send = (body) => server.call("PATCH", `/extension/installations/${installation}/heartbeat`, body);
+  const body = { extension_version: "1.0.23", bot_state: "running", queue_size: 0, dead_count: 0, captured_count: 2, skipped_count: 3, latency_ms: 40, device_id: "dev-health", browser: "Chrome", os: "Windows" };
+  assert.equal((await send(body)).status, 200);
+  assert.equal((await send(body)).status, 200, "the same state again");
+  assert.equal((await send({ ...body, bot_state: "stale", last_error: "Server unreachable" })).status, 200);
+  assert.equal((await send(undefined)).status, 200, "a heartbeat without a body still counts as seen");
+  const database = new DatabaseSync(server.databasePath, { readOnly: true });
+  const rows = database.prepare("SELECT bot_state, version, last_error FROM bot_health WHERE device_id = 'dev-health' ORDER BY id").all();
+  const version = database.prepare("SELECT extension_version FROM businesses WHERE id = ?").get(business).extension_version;
+  database.close();
+  assert.deepEqual(rows.map((r) => [r.bot_state, r.version, r.last_error]), [["running", "1.0.23", null], ["stale", "1.0.23", "Server unreachable"]]);
+  assert.equal(version, "1.0.23");
+});
+
 test("per-keyword limits are counted by rule id and every rule setting reaches the extension", async () => {
   const created = await server.call("POST", `/businesses/${business}/keyword-rules`, {
     keyword: "sildenafil", match: "contains", minimum_quantity: 5, max_leads_per_day: 2, countries: ["us"],
