@@ -105,7 +105,7 @@ export default function DashboardPage() {
   const settingsRes = useResource(() => apiClient.getFilterSettings(business.id), [business.id]);
   const extensionRes = useResource(() => apiClient.getExtension(business.id), [business.id], { refreshMs: 30000 });
 
-  const inRange = useMemo(() => leadsRes.data ?? [], [leadsRes.data]);
+  const inRange = useMemo(() => (leadsRes.data ?? []).filter((l) => l.status !== "not_retrieved"), [leadsRes.data]);
 
   const stats = useMemo(() => {
     const by = (status) => inRange.filter((l) => l.status === status).length;
@@ -114,7 +114,6 @@ export default function DashboardPage() {
       total: inRange.length,
       retrieved: retrieved.length,
       filtered: by("filtered"),
-      notRetrieved: by("not_retrieved"),
       pending: by("pending"),
       emails: retrieved.filter((l) => l.email).length,
       phones: retrieved.filter((l) => l.phone).length,
@@ -158,7 +157,6 @@ export default function DashboardPage() {
     !online && { tone: "danger", icon: "puzzle", text: <>The extension is <strong>offline</strong>. Open IndiaMART BuyLeads with the extension running.</>, href: "/extension" },
     topKeywords[0] && { tone: "accent", icon: "trend", text: <>Most leads matched <strong>{topKeywords[0][0]}</strong> ({topKeywords[0][1]}) in this period.</>, href: "/leads" },
     filterReasons[0] && { tone: "gold", icon: "filter", text: <><strong>{filterReasons[0][1]}</strong> {filterReasons[0][1] === 1 ? "lead was" : "leads were"} filtered for “{filterReasons[0][0]}”. Review your filters.</>, href: "/filters" },
-    stats.notRetrieved > 0 && { tone: "danger", icon: "alert", text: <><strong>{stats.notRetrieved}</strong> {stats.notRetrieved === 1 ? "purchase" : "purchases"} failed. Open {stats.notRetrieved === 1 ? "it" : "them"} to see why.</>, href: "/leads?status=not_retrieved" },
     dailyLimit > 0 && boughtToday >= dailyLimit && { tone: "gold", icon: "ban", text: <>Today&apos;s limit of <strong>{dailyLimit}</strong> purchases is reached.</>, href: "/filters" },
     { tone: "success", icon: "webhook", text: <>Send retrieved leads straight to your CRM with a webhook.</>, href: "/webhooks" },
   ].filter(Boolean);
@@ -189,11 +187,10 @@ export default function DashboardPage() {
 
       <div className="grid grid-cols-[minmax(0,1fr)_300px] items-start gap-[18px] max-[1280px]:grid-cols-[minmax(0,1fr)]">
         <div className="grid min-w-0 gap-4">
-          <div className="grid grid-cols-4 gap-3.5 max-[1280px]:grid-cols-2 max-[760px]:grid-cols-1">
+          <div className="grid grid-cols-3 gap-3.5 max-[1280px]:grid-cols-2 max-[760px]:grid-cols-1">
             <KpiCard tone="accent" icon="leads" label="Total leads" value={stats.total} note={stats.pending ? `${stats.pending} being bought now` : "Seen by the extension"} />
             <KpiCard tone="success" icon="check" label="Retrieved" value={stats.retrieved} trend={pct(stats.retrieved)} note="Bought with contacts" />
             <KpiCard tone="gold" icon="filter" label="Filtered" value={stats.filtered} trend={pct(stats.filtered)} note="Blocked by your rules" />
-            <KpiCard tone="danger" icon="ban" label="Not retrieved" value={stats.notRetrieved} trend={pct(stats.notRetrieved)} note="Purchase failed" />
           </div>
 
           <div className="grid grid-cols-[repeat(auto-fit,minmax(180px,1fr))] gap-3.5">
@@ -273,7 +270,6 @@ export default function DashboardPage() {
                 { value: "all", label: "All" },
                 { value: "retrieved", label: "Retrieved" },
                 { value: "filtered", label: "Filtered" },
-                { value: "not_retrieved", label: "Not retrieved" },
               ]}
             />
             {leadsRes.error ? <p className="m-0 text-danger">{leadsRes.error}</p> : null}

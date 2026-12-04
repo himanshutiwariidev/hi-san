@@ -17,7 +17,6 @@ const navigation = [
       { href: "/leads", label: "All leads" },
       { href: "/leads?status=retrieved", label: "Retrieved" },
       { href: "/leads?status=filtered", label: "Filtered" },
-      { href: "/leads?status=not_retrieved", label: "Not retrieved" },
     ],
   },
   { href: "/keywords", label: "Keywords", icon: "filter" },

@@ -25,7 +25,6 @@ export default function UsagePage() {
   const today = todayRes.data ?? [];
   const bought = today.filter((l) => l.status === "retrieved").length;
   const inProgress = today.filter((l) => l.status === "pending").length;
-  const failed = today.filter((l) => l.status === "not_retrieved").length;
   const limit = settingsRes.data?.daily_limit ?? 0;
   const used = bought + inProgress;
   const pct = limit ? Math.min(100, Math.round((used / limit) * 100)) : 0;
@@ -36,16 +35,16 @@ export default function UsagePage() {
   const usageRes = useResource(() => apiClient.getUsage(day), [day], { refreshMs: 30000 });
   const usageRows = useMemo(() => usageRes.data?.businesses ?? [], [usageRes.data]);
   const usageById = useMemo(() => new Map(usageRows.map((row) => [row.business_id, row])), [usageRows]);
+  const visibleTotal = (row) => (row ? (row.retrieved ?? 0) + (row.pending ?? 0) + (row.filtered ?? 0) : 0);
   const totals = useMemo(
     () =>
       usageRows.reduce(
         (sum, row) => ({
           retrieved: sum.retrieved + row.retrieved,
           pending: sum.pending + row.pending,
-          not_retrieved: sum.not_retrieved + row.not_retrieved,
-          total: sum.total + row.total,
+          total: sum.total + visibleTotal(row),
         }),
-        { retrieved: 0, pending: 0, not_retrieved: 0, total: 0 }
+        { retrieved: 0, pending: 0, total: 0 }
       ),
     [usageRows]
   );
@@ -79,7 +78,7 @@ export default function UsagePage() {
           </span>
         ) : null}
         <p className="m-0 text-[13px] text-muted">
-          {bought} retrieved · {inProgress} in progress · {failed} failed. Failed purchases do not count towards the limit.
+          {bought} retrieved · {inProgress} in progress.
         </p>
       </Card>
 
@@ -114,7 +113,6 @@ export default function UsagePage() {
             <tr>
               <Th>Business</Th>
               <Th>Bought</Th>
-              <Th>Failed</Th>
               <Th>Leads seen</Th>
               <Th>Bought this month</Th>
               <Th>Extension</Th>
@@ -130,8 +128,7 @@ export default function UsagePage() {
                     <span className="font-semibold">{cell(row, "retrieved")}</span>
                     {showingDay && row?.pending ? <span className="ml-1.5 text-xs text-muted">+{row.pending} buying</span> : null}
                   </Td>
-                  <Td className="tabular-nums">{cell(row, "not_retrieved")}</Td>
-                  <Td className="tabular-nums">{cell(row, "total")}</Td>
+                  <Td className="tabular-nums">{showingDay && row ? visibleTotal(row) : "…"}</Td>
                   <Td className="tabular-nums">{b.leads_this_month}</Td>
                   <Td>
                     <StatusPill tone={isOnline(b.last_heartbeat) ? "success" : "muted"}>{isOnline(b.last_heartbeat) ? "Online" : "Offline"}</StatusPill>
@@ -148,7 +145,6 @@ export default function UsagePage() {
                   <span className="font-bold">{showingDay ? totals.retrieved : "…"}</span>
                   {showingDay && totals.pending ? <span className="ml-1.5 text-xs text-muted">+{totals.pending} buying</span> : null}
                 </Td>
-                <Td className="font-bold tabular-nums">{showingDay ? totals.not_retrieved : "…"}</Td>
                 <Td className="font-bold tabular-nums">{showingDay ? totals.total : "…"}</Td>
                 <Td />
                 <Td />
@@ -156,7 +152,7 @@ export default function UsagePage() {
             </tfoot>
           ) : null}
         </Table>
-        <p className="m-0 text-[13px] text-muted">Bought = purchases confirmed with buyer contacts. Failed = purchases IndiaMART refused, which do not use the daily limit.</p>
+        <p className="m-0 text-[13px] text-muted">Bought = purchases confirmed with buyer contacts.</p>
       </Card>
     </div>
   );

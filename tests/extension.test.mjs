@@ -787,3 +787,93 @@ test("daily limit: counts from yesterday are not used once the server's day has 
   assert.equal(api.decideLeadLocally(lead, config({}), counters, now).decision, "captured", "a server from before this change sends no such number");
   assert.equal(api.decideLeadLocally(lead, { ...config({ resets_in_ms: 1 }), requested_at: undefined }, counters, now).decision, "captured", "without a request time there is nothing to measure from");
 });
+
+test("retrieval: soft throttle failure ('Please retry after some time.') schedules a fast retry and finalizes cleanly", async () => {
+  const tab = makeTab();
+  const timers = [];
+  tab.window.setTimeout = (fn, ms) => {
+    timers.push({ fn, ms });
+    return timers.length;
+  };
+  tab.buyAnswer = { ok: true, status: 200, retryAfterSeconds: null, json: { Status: "Failure", MESSAGE: "Please retry after some time." } };
+  tab.api.decidePolledLeads([tab.parse(imRow({ ETO_OFR_ID: "70030" }))], "biz", tab.config, "push");
+  await settle();
+  const firstFailure = tab.sent.find((message) => message.type === "INDIAMART_LEAD_ENRICHMENT_FAILED");
+  assert.equal(firstFailure.final, false);
+  assert.match(firstFailure.error, /^buy_failed:Please retry after some time\./);
+  const retryTimer = timers.find((timer) => timer.ms >= 750 && timer.ms < 1000);
+  assert.ok(retryTimer, `expected fast ~750ms active timer, got ${JSON.stringify(timers.map((t) => t.ms))}`);
+
+  // Third failure finalizes cleanly instead of leaving the lead stuck pending.
+  const marker = { client_event_id: "im-ofr:70030", business_id: "biz", decision: "captured", synced_at: new Date().toISOString() };
+  await tab.api.recordEnrichmentAttempt(marker, "buy_failed:Please retry after some time.", void 0, true, [750, 2000]);
+  await tab.api.recordEnrichmentAttempt(marker, "buy_failed:Please retry after some time.", void 0, true, [750, 2000]);
+  assert.equal(tab.sent.at(-1).final, true);
+  assert.equal(tab.api.shouldAutoEnrichMarker(marker, Date.now() + 60_000), false);
+});
+
+test("retrieval: a push lead captured on a non-lock tab is handed off immediately to the buying tab", async () => {
+  const channelListeners = new Map();
+  class FakeChannel {
+    constructor(name) {
+      this.name = name;
+    }
+    addEventListener(type, fn) {
+      const list = channelListeners.get(this.name) ?? [];
+      list.push(fn);
+      channelListeners.set(this.name, list);
+    }
+    postMessage(data) {
+      for (const fn of channelListeners.get(this.name) ?? []) {
+        fn({ data });
+      }
+    }
+  }
+  const makeChannelTab = (pollerStarted) => {
+    const tab = makeTab({ pollerStarted });
+    tab.context.BroadcastChannel = FakeChannel;
+    return tab;
+  };
+  const lockTab = makeChannelTab(true);
+  lockTab.api.startLeadHandoffListener();
+  const pushTab = makeChannelTab(false);
+  pushTab.api.setState("pollLock", { owner: "lock-tab", at: Date.now() });
+
+  const lead = pushTab.parse(imRow({ ETO_OFR_ID: "70031" }));
+  pushTab.api.decidePolledLeads([lead], "biz", pushTab.config, "push");
+  await settle();
+
+  assert.equal(pushTab.buys.length, 0, "non-lock tab does not buy directly");
+  assert.equal(lockTab.buys.length, 1, "buying tab received push snapshot and bought immediately");
+  assert.equal(String(lockTab.buys[0].ofrid), "70031");
+});
+
+test("retrieval: a captured lead snapshot survives reload so pending buys recover", async () => {
+  const tab1 = makeTab();
+  tab1.buyAnswer = { ok: true, status: 200, retryAfterSeconds: null, json: { Status: "Failure", MESSAGE: "Please retry after some time." } };
+  const timers = [];
+  tab1.window.setTimeout = (fn, ms) => {
+    timers.push({ fn, ms });
+    return timers.length;
+  };
+  tab1.api.decidePolledLeads([tab1.parse(imRow({ ETO_OFR_ID: "70032" }))], "biz", tab1.config, "push");
+  await settle();
+  // Flush the debounced capturedApiCache timer (50ms).
+  const cacheTimer = timers.find((timer) => timer.ms === 50);
+  assert.ok(cacheTimer, "expected capturedApiCache write timer");
+  cacheTimer.fn();
+  await settle();
+  assert.ok(tab1.storage.capturedApiCache["70032"], "snapshot saved for retry/reload recovery");
+
+  const tab2 = makeTab();
+  Object.assign(tab2.storage, tab1.storage, {
+    selectedBusinessId: "biz",
+    leadDecisionMarkers: {
+      "im-ofr:70032": { client_event_id: "im-ofr:70032", business_id: "biz", decision: "captured", synced_at: new Date().toISOString() },
+    },
+  });
+  await tab2.api.loadStoredLeadDecisions();
+  await settle();
+  assert.equal(tab2.buys.length, 1, "reloaded tab recovers and executes pending buy");
+  assert.equal(String(tab2.buys[0].ofrid), "70032");
+});

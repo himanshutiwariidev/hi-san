@@ -170,10 +170,15 @@
     ["united kingdom", "uk", "gb", "great britain", "britain", "england"],
     ["united arab emirates", "uae", "ae", "emirates"]
   ];
+  var COUNTRY_ALIAS_MAP = /* @__PURE__ */ new Map();
+  for (const group of COUNTRY_ALIAS_GROUPS) {
+    for (const name of group) {
+      COUNTRY_ALIAS_MAP.set(name, group);
+    }
+  }
   function countryCandidates(allowed) {
     const normalized = normalizeText(allowed);
-    const group = COUNTRY_ALIAS_GROUPS.find((names) => names.includes(normalized));
-    return group ?? [normalized];
+    return COUNTRY_ALIAS_MAP.get(normalized) ?? [normalized];
   }
   function nameInText(name, text3) {
     return text3 === name || new RegExp(`(^|[^\\p{L}\\p{N}_])${escapeRegExp(name)}($|[^\\p{L}\\p{N}_])`, "u").test(text3);
@@ -196,6 +201,11 @@
   function isIndianLead(lead) {
     return normalizeText(lead.country_iso) === "in" || nameInText("india", normalizeText(lead.country));
   }
+  var INDIAN_STATE_MAP = /* @__PURE__ */ new Map();
+  for (const state of INDIAN_STATES) {
+    INDIAN_STATE_MAP.set(normalizeText(state.name), state);
+    INDIAN_STATE_MAP.set(normalizeText(state.code), state);
+  }
   function stateAllowed(lead, allowedStates) {
     const text3 = normalizeText(lead.state ?? lead.country);
     if (!text3) {
@@ -203,9 +213,7 @@
     }
     return allowedStates.some((allowed) => {
       const normalized = normalizeText(allowed);
-      const known = INDIAN_STATES.find(
-        (state) => normalizeText(state.name) === normalized || normalizeText(state.code) === normalized
-      );
+      const known = INDIAN_STATE_MAP.get(normalized);
       const name = known ? normalizeText(known.name) : normalized;
       return nameInText(name, text3) || known !== void 0 && text3 === normalizeText(known.code);
     });
@@ -351,20 +359,32 @@
     const oneContact = lead.has_email || lead.has_phone || lead.has_whatsapp || lead.email_verified === true || lead.phone_verified === true;
     return lead.buyer_member_months != null && lead.buyer_member_months >= TRUSTED_BUYER_MIN_MEMBER_MONTHS && oneContact;
   }
+  var settingsNormalizationCache = /* @__PURE__ */ new WeakMap();
+  function getNormalizedSettings(settings) {
+    let cached = settingsNormalizationCache.get(settings);
+    if (!cached) {
+      cached = {
+        allowedCountries: (settings.allowed_countries ?? []).map(normalizeText).filter(Boolean),
+        allowedStates: (settings.allowed_states ?? []).filter((state) => normalizeText(state)),
+        allowedCategories: (settings.allowed_categories ?? []).map(normalizeText).filter(Boolean),
+        blockedCategories: (settings.blocked_categories ?? []).map(normalizeText).filter(Boolean)
+      };
+      settingsNormalizationCache.set(settings, cached);
+    }
+    return cached;
+  }
   function categoryAllowed(lead, settings) {
     const parts = categoryParts(lead.category);
-    const allowed = (settings.allowed_categories ?? []).map(normalizeText).filter(Boolean);
-    const blocked = (settings.blocked_categories ?? []).map(normalizeText).filter(Boolean);
-    if (blocked.some((category) => parts.includes(category))) {
+    const { allowedCategories, blockedCategories } = getNormalizedSettings(settings);
+    if (blockedCategories.some((category) => parts.includes(category))) {
       return false;
     }
-    return !allowed.length || allowed.some((category) => parts.includes(category));
+    return !allowedCategories.length || allowedCategories.some((category) => parts.includes(category));
   }
   function classifyLeadLocally(lead, config) {
     const { settings } = config;
     const normalizedTitle = normalizeText(lead.title);
-    const allowedCountries = settings.allowed_countries.map(normalizeText).filter(Boolean);
-    const allowedStates = (settings.allowed_states ?? []).filter((state) => normalizeText(state));
+    const { allowedCountries, allowedStates } = getNormalizedSettings(settings);
     const indianLead = isIndianLead(lead);
     if (isInvalidLeadTitle(lead.title)) {
       return skipped("invalid_title");
@@ -441,8 +461,7 @@
     try {
       const { settings } = config;
       const normalizedTitle = normalizeText(lead.title);
-      const allowedCountries = settings.allowed_countries.map(normalizeText).filter(Boolean);
-      const allowedStates = (settings.allowed_states ?? []).filter((state) => normalizeText(state));
+      const { allowedCountries, allowedStates } = getNormalizedSettings(settings);
       const rules = compiledRules(config);
       const negativeText = settings.negative_keyword_full_text === true ? negativeSearchText(lead) : normalizedTitle;
       const excluded = rules.find((rule) => rule.type === "negative" && rule.matches(negativeText));
@@ -1636,6 +1655,17 @@
   var markersByClientEventId = /* @__PURE__ */ new Map();
   var MARKER_STORAGE_KEY = "leadDecisionMarkers";
   var ENRICHMENT_RETRY_DELAYS_MS = [2e3, 1e4];
+  var SOFT_THROTTLE_RETRY_DELAYS_MS = [750, 2e3];
+  var SOFT_THROTTLE_RETRY_PATTERN = /please\s+retry\s+after|try\s+again\s+later|temporarily\s+unavailable|\bbusy\b/i;
+  var CAPTURED_API_CACHE_KEY = "capturedApiCache";
+  var MAX_CAPTURED_API_CACHE = 30;
+  var CAPTURED_API_CACHE_TTL_MS = 15 * 6e4;
+  var LEAD_HANDOFF_CHANNEL_NAME = "hisan-bot-lead-handoff";
+  var capturedApiSnapshots = /* @__PURE__ */ new Map();
+  var capturedApiCacheWriteTimer;
+  var scheduledRetryTimers = /* @__PURE__ */ new Map();
+  var handoffChannel = null;
+  var handoffListenerStarted = false;
   var ENRICHED_STORAGE_KEY = "enrichedLeadIds";
   var MAX_STORED_ENRICHED_IDS = 500;
   var apiLeadIndex = new BlApiLeadIndex();
@@ -1671,6 +1701,10 @@
       window.clearTimeout(apiPollTimer);
       apiPollTimer = void 0;
     }
+    for (const timer of scheduledRetryTimers.values()) {
+      window.clearTimeout(timer);
+    }
+    scheduledRetryTimers.clear();
   }
   function handleChromeApiError(caught) {
     if (!isExtensionContextInvalidatedError(caught)) {
@@ -1785,9 +1819,106 @@
   function enrichmentHasBuyerData(enrichment) {
     return Boolean(enrichment.buyer_name || enrichment.buyer_phone || enrichment.buyer_email);
   }
-  function recordEnrichmentFailure(clientEventId, now = Date.now(), retryAt) {
+  function clearScheduledRetry(clientEventId) {
+    const timer = scheduledRetryTimers.get(clientEventId);
+    if (timer !== void 0) {
+      if (typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+        window.clearTimeout(timer);
+      }
+      scheduledRetryTimers.delete(clientEventId);
+    }
+  }
+  function scheduleMarkerRetry(marker, nextAttemptAt) {
+    if (!Number.isFinite(nextAttemptAt) || typeof window === "undefined" || typeof window.setTimeout !== "function") {
+      return;
+    }
+    const waitMs = nextAttemptAt - Date.now();
+    if (waitMs > 15e3) {
+      return;
+    }
+    clearScheduledRetry(marker.client_event_id);
+    const timer = window.setTimeout(() => {
+      scheduledRetryTimers.delete(marker.client_event_id);
+      if (extensionContextInvalidated) {
+        return;
+      }
+      const currentMarker = markersByClientEventId.get(marker.client_event_id) ?? marker;
+      autoEnrichCapturedLeadMarkers([currentMarker], "retry");
+    }, Math.max(0, waitMs) + 25);
+    scheduledRetryTimers.set(marker.client_event_id, timer);
+  }
+  function compactApiSnapshot(api) {
+    return {
+      ofr_id: api.ofr_id,
+      title: api.title,
+      country: api.country ?? null,
+      mcat_id: api.mcat_id ?? null,
+      grid_parameters: api.grid_parameters ?? null,
+      posted_at_ms: api.posted_at_ms ?? null,
+      member_since: api.member_since ?? null,
+      enrichment: api.enrichment ?? {}
+    };
+  }
+  function schedulePersistCapturedApiCache() {
+    if (capturedApiCacheWriteTimer === void 0 && typeof window !== "undefined" && typeof window.setTimeout === "function") {
+      capturedApiCacheWriteTimer = window.setTimeout(() => {
+        capturedApiCacheWriteTimer = void 0;
+        void persistCapturedApiCache();
+      }, 50);
+    }
+  }
+  async function persistCapturedApiCache(now = Date.now()) {
+    const entries = [...capturedApiSnapshots.entries()].filter(([, value]) => now - value.at < CAPTURED_API_CACHE_TTL_MS).sort(([, first], [, second]) => second.at - first.at).slice(0, MAX_CAPTURED_API_CACHE);
+    await safeStorageSet({ [CAPTURED_API_CACHE_KEY]: Object.fromEntries(entries) });
+  }
+  function rememberCapturedApiSnapshot(api, now = Date.now()) {
+    const compact = compactApiSnapshot(api);
+    capturedApiSnapshots.set(api.ofr_id, { api: compact, at: now });
+    while (capturedApiSnapshots.size > MAX_CAPTURED_API_CACHE) {
+      capturedApiSnapshots.delete(capturedApiSnapshots.keys().next().value);
+    }
+    schedulePersistCapturedApiCache();
+  }
+  function forgetCapturedApiSnapshot(clientEventId) {
+    clearScheduledRetry(clientEventId);
+    if (clientEventId.startsWith("im-ofr:") && capturedApiSnapshots.delete(clientEventId.slice("im-ofr:".length))) {
+      schedulePersistCapturedApiCache();
+    }
+  }
+  function restoreCapturedApiCache(stored, now = Date.now()) {
+    const restored = [];
+    for (const [ofrId, entry] of Object.entries(stored ?? {})) {
+      if (entry?.api?.ofr_id && typeof entry.at === "number" && now - entry.at < CAPTURED_API_CACHE_TTL_MS) {
+        if (!capturedApiSnapshots.has(ofrId)) {
+          capturedApiSnapshots.set(ofrId, entry);
+        }
+        if (!apiLeadIndex.get(ofrId)) {
+          restored.push(entry.api);
+        }
+      }
+    }
+    if (restored.length) {
+      apiLeadIndex.add(restored);
+    }
+  }
+  function broadcastCapturedLead(businessId, marker, api) {
+    if (typeof BroadcastChannel === "undefined") {
+      return;
+    }
+    try {
+      handoffChannel ??= new BroadcastChannel(LEAD_HANDOFF_CHANNEL_NAME);
+      handoffChannel.postMessage({
+        type: "CAPTURED_API_LEAD",
+        businessId,
+        marker,
+        api: compactApiSnapshot(api)
+      });
+    } catch {
+    }
+  }
+  function recordEnrichmentFailure(clientEventId, now = Date.now(), retryAt, delays = ENRICHMENT_RETRY_DELAYS_MS) {
     const attempts = (enrichmentRetryStates.get(clientEventId)?.attempts ?? 0) + 1;
-    const delay = attempts <= ENRICHMENT_RETRY_DELAYS_MS.length ? ENRICHMENT_RETRY_DELAYS_MS[attempts - 1] : Number.POSITIVE_INFINITY;
+    const delay = attempts <= delays.length ? delays[attempts - 1] : Number.POSITIVE_INFINITY;
     const state = { attempts, nextAttemptAt: retryAt ?? now + delay };
     enrichmentRetryStates.set(clientEventId, state);
     return state;
@@ -1820,6 +1951,7 @@
     }
     enrichedLeadIds.add(marker.client_event_id);
     enrichmentRetryStates.delete(marker.client_event_id);
+    forgetCapturedApiSnapshot(marker.client_event_id);
     await persistEnrichedLeadId(marker.client_event_id);
     await safeStorageSet({
       lastLeadEnrichmentAttempt: {
@@ -1836,13 +1968,16 @@
   function shouldReportEnrichmentFailure(attempt) {
     return [1, 2, 5, 10].includes(attempt) || attempt % 20 === 0;
   }
-  async function recordEnrichmentAttempt(marker, error, retryAt, givesUp = false) {
-    const retry = recordEnrichmentFailure(marker.client_event_id, Date.now(), retryAt);
+  async function recordEnrichmentAttempt(marker, error, retryAt, givesUp = false, delays = ENRICHMENT_RETRY_DELAYS_MS) {
+    const retry = recordEnrichmentFailure(marker.client_event_id, Date.now(), retryAt, delays);
     const final = givesUp && !Number.isFinite(retry.nextAttemptAt);
     if (final) {
       localCaptures.delete(marker.client_event_id);
       enrichedLeadIds.add(marker.client_event_id);
+      forgetCapturedApiSnapshot(marker.client_event_id);
       await persistEnrichedLeadId(marker.client_event_id);
+    } else if (Number.isFinite(retry.nextAttemptAt)) {
+      scheduleMarkerRetry(marker, retry.nextAttemptAt);
     }
     const backendLeadId = markersByClientEventId.get(marker.client_event_id)?.backend_lead_id ?? marker.backend_lead_id;
     safeSendMessage({
@@ -1926,7 +2061,8 @@
       const retryAt = Date.now() + outcome.retryAfterSeconds * 1e3;
       await recordEnrichmentAttempt(marker, `rate_limited:${Math.round(outcome.retryAfterSeconds)}s`, retryAt);
     } else {
-      await recordEnrichmentAttempt(marker, `buy_failed:${outcome.message} (${timing})`, void 0, true);
+      const delays = SOFT_THROTTLE_RETRY_PATTERN.test(outcome.message ?? "") ? SOFT_THROTTLE_RETRY_DELAYS_MS : ENRICHMENT_RETRY_DELAYS_MS;
+      await recordEnrichmentAttempt(marker, `buy_failed:${outcome.message} (${timing})`, void 0, true, delays);
     }
     return outcome;
   }
@@ -1964,6 +2100,7 @@
       MARKER_STORAGE_KEY,
       ENRICHED_STORAGE_KEY,
       DECIDED_LEAD_KEYS_STORAGE_KEY,
+      CAPTURED_API_CACHE_KEY,
       "authSession",
       "selectedBusinessId"
     ]);
@@ -1972,6 +2109,7 @@
     }
     storedMarkersLoaded = true;
     restoreDecidedLeadKeys(state[DECIDED_LEAD_KEYS_STORAGE_KEY]);
+    restoreCapturedApiCache(state[CAPTURED_API_CACHE_KEY]);
     for (const clientEventId of Object.keys(state[ENRICHED_STORAGE_KEY] ?? {})) {
       enrichedLeadIds.add(clientEventId);
     }
@@ -2056,6 +2194,10 @@
         }
         if (changes[LAST_LIST_REQUEST_STORAGE_KEY]) {
           lastListRequestAt = Math.max(lastListRequestAt, Number(changes[LAST_LIST_REQUEST_STORAGE_KEY].newValue) || 0);
+        }
+        if (changes[CAPTURED_API_CACHE_KEY]) {
+          restoreCapturedApiCache(changes[CAPTURED_API_CACHE_KEY].newValue);
+          autoEnrichCapturedLeadMarkers([...markersByClientEventId.values()]);
         }
         if (changes[MARKER_STORAGE_KEY]) {
           const businessId = captureState ? resolveSelectedBusinessId(captureState) : null;
@@ -2156,8 +2298,11 @@
   }
   function alreadyDecided(api) {
     const id = apiLeadClientEventId(api.ofr_id);
+    if (seenLeadIds.has(id) || localDecisionsByClientEventId.has(id) || markersByClientEventId.has(id) || decidedLeadKeys.has(`ofr:${api.ofr_id}`)) {
+      return true;
+    }
     const cardDecision = decidedLeadKeys.get(titleLeadKey(api.title, api.country))?.id;
-    return seenLeadIds.has(id) || localDecisionsByClientEventId.has(id) || markersByClientEventId.has(id) || decidedLeadKeys.has(`ofr:${api.ofr_id}`) || Boolean(cardDecision && !cardDecision.startsWith("im-ofr:"));
+    return Boolean(cardDecision && !cardDecision.startsWith("im-ofr:"));
   }
   function startBridgeResponseListener() {
     if (bridgeListenerStarted) {
@@ -2426,6 +2571,33 @@
     }
     return resetRealtimeThrottle(safeLocalStorage(), now);
   }
+  function startLeadHandoffListener() {
+    if (handoffListenerStarted || typeof BroadcastChannel === "undefined") {
+      return;
+    }
+    handoffListenerStarted = true;
+    try {
+      handoffChannel ??= new BroadcastChannel(LEAD_HANDOFF_CHANNEL_NAME);
+      handoffChannel.addEventListener("message", (event) => {
+        const data = event.data;
+        if (!data || data.type !== "CAPTURED_API_LEAD" || !data.api?.ofr_id || !data.marker?.client_event_id) {
+          return;
+        }
+        const selectedBusinessId = captureState ? resolveSelectedBusinessId(captureState) : null;
+        if (selectedBusinessId && data.businessId !== selectedBusinessId) {
+          return;
+        }
+        if (!apiLeadIndex.get(data.api.ofr_id)) {
+          apiLeadIndex.add([data.api]);
+        }
+        rememberMarkers([data.marker]);
+        if (canBuyInThisTab()) {
+          autoEnrichCapturedLeadMarkers([data.marker], "fresh");
+        }
+      });
+    } catch {
+    }
+  }
   function startRealtimeLeadListener() {
     if (realtimeListenerStarted || typeof BroadcastChannel === "undefined") {
       return;
@@ -2616,12 +2788,14 @@
     });
     const buyNow = canBuyInThisTab(now);
     const fresh = leads.filter((api) => !alreadyDecided(api)).sort((first, second) => (second.posted_at_ms ?? 0) - (first.posted_at_ms ?? 0));
+    const counters = currentCaptureCounters(config, localCaptures.values());
+    const pendingSkipExplanations = [];
     const recorded = [];
     let undecided = 0;
     let deferred = 0;
     for (const api of fresh) {
       const lead = apiLeadToCapturedLead(api, sourceUrl, now);
-      const decision = decideLeadLocally(lead, config, currentCaptureCounters(config, localCaptures.values()), now);
+      const decision = decideLeadLocally(lead, config, counters, now);
       if (!decision) {
         undecided += 1;
         if (source === "sweep") {
@@ -2641,7 +2815,7 @@
         continue;
       }
       if (decision.decision === "skipped") {
-        decision.explanation = explainSkip(lead, config);
+        pendingSkipExplanations.push({ decision, lead });
       }
       const firstSeenAt = contactSignalsMissingSince.get(api.ofr_id);
       contactSignalsMissingSince.delete(api.ofr_id);
@@ -2661,12 +2835,25 @@
         awaitContactSignals(api.ofr_id, businessId, id, now);
       }
       if (decision.decision === "captured") {
+        const existed = localCaptures.has(id);
         localCaptures.set(id, { ruleIds: decision.matched_positive_rule_ids });
+        if (!existed) {
+          counters.captured += 1;
+          for (const ruleId of decision.matched_positive_rule_ids) {
+            counters.keyword[ruleId] = (counters.keyword[ruleId] ?? 0) + 1;
+          }
+        }
         if (buyNow && shouldAutoEnrichMarker(marker, now)) {
           startBuy(marker, api, positions.get(api.ofr_id) ?? 1, "fresh", stored, receivedAt, firstSeenAt);
+        } else if (!buyNow) {
+          broadcastCapturedLead(businessId, marker, api);
         }
+        rememberCapturedApiSnapshot(api, now);
       }
       recorded.push({ ...lead, seen: sightingOf(api, source, receivedAt, now), local_decision: decision });
+    }
+    for (const item of pendingSkipExplanations) {
+      item.decision.explanation = explainSkip(item.lead, config);
     }
     sendLateContactSignals(leads, now);
     if (undecided) {
@@ -3066,6 +3253,7 @@
       });
       startPageDataListener();
       startRealtimeLeadListener();
+      startLeadHandoffListener();
       startApiPoller();
       startCaptureStateSync();
       startBackgroundKeepAlive();

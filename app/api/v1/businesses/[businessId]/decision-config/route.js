@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { db } from "@/lib/server/db";
 import { requireBusiness, requireUser } from "@/lib/server/auth";
+import { expireStalePending } from "@/lib/server/engine";
 import { route } from "@/lib/server/http";
 import { MAX_DAILY_CAPTURE_LIMIT, parseFilterSettings } from "@/lib/server/serializers";
 import { businessDate, businessDayStartIso, msUntilNextBusinessDay } from "@/lib/businessDay";
@@ -24,7 +25,10 @@ export const GET = route(async (_request, { businessId }) => {
   const utcToday = new Date(nowMs).toISOString().slice(0, 10);
   const startOfDay = businessDayStartIso(nowMs);
 
-  // A purchase in progress uses up the daily limit too. A failed one gives its slot back.
+  // A purchase in progress uses up the daily limit too. A failed one gives its slot back. A purchase the extension
+  // never reported on (15+ minutes) counts as failed here too, not only when someone opens the Leads page: before,
+  // such purchases kept the limit full all night and the bot skipped every matching lead.
+  expireStalePending(business.id);
   const boughtToday = db
     .prepare("SELECT matched_keyword, matched_rule_ids FROM leads WHERE business_id = ? AND status IN ('pending', 'retrieved') AND received_at >= ?")
     .all(business.id, startOfDay);

@@ -6270,7 +6270,7 @@ function isRetrieving(row) {
   return row.decision === "captured" && !hasBuyerDetails(row);
 }
 function isHiddenFromBusiness(row) {
-  return row.decision === "skipped" && row.skip_reason === "indiamart_not_retrieved";
+  return (row.decision === "skipped" && row.skip_reason === "indiamart_not_retrieved") || row.contact_state === "FAILED";
 }
 function isFiltered(row) {
   return row.decision === "skipped";

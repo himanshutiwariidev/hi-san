@@ -390,6 +390,23 @@ test("the daily limit counts purchases in progress and frees failed ones", async
   assert.equal(await today(), start);
 });
 
+test("a purchase the extension never reported on frees its daily-limit slot after 15 minutes, without anyone opening the Leads page", async () => {
+  const today = async () => (await server.call("GET", `/businesses/${business}/decision-config`)).data.today.captured_count;
+  const start = await today();
+  const { event } = await capture();
+  const { lead_id } = await ingest(event);
+  assert.equal(await today(), start + 1, "in progress, it holds a slot");
+  const database = new DatabaseSync(server.databasePath);
+  database.prepare("UPDATE leads SET decided_at = ? WHERE id = ?").run(new Date(Date.now() - 20 * 60000).toISOString(), lead_id);
+  database.close();
+  assert.equal(await today(), start, "after 15 minutes with no result, the slot is free again");
+  const stored = new DatabaseSync(server.databasePath, { readOnly: true });
+  const row = stored.prepare("SELECT status, filter_reason FROM leads WHERE id = ?").get(lead_id);
+  stored.close();
+  assert.equal(row.status, "not_retrieved");
+  assert.equal(row.filter_reason, "Extension did not report a result");
+});
+
 test("per-keyword limits are counted by rule id and every rule setting reaches the extension", async () => {
   const created = await server.call("POST", `/businesses/${business}/keyword-rules`, {
     keyword: "sildenafil", match: "contains", minimum_quantity: 5, max_leads_per_day: 2, countries: ["us"],

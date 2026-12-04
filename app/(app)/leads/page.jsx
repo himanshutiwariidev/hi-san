@@ -33,7 +33,6 @@ const statCards = [
   { key: "total", label: "Total leads", icon: "leads", iconBg: "bg-accent-soft", iconColor: "text-accent-dark" },
   { key: "retrieved", label: "Retrieved", icon: "check", iconBg: "bg-accent-soft", iconColor: "text-success" },
   { key: "filtered", label: "Filtered", icon: "filter", iconBg: "bg-surface-muted", iconColor: "text-gold-text" },
-  { key: "not_retrieved", label: "Not retrieved", icon: "ban", iconBg: "bg-warning-bg", iconColor: "text-danger" },
 ];
 
 function LeadsView() {
@@ -57,7 +56,7 @@ function LeadsView() {
     [business.id, range],
     { refreshMs: 30000 }
   );
-  const leads = useMemo(() => leadsRes.data ?? [], [leadsRes.data]);
+  const leads = useMemo(() => (leadsRes.data ?? []).filter((l) => l.status !== "not_retrieved"), [leadsRes.data]);
 
   const inRange = useMemo(
     () => (days ? leads.filter((l) => new Date(l.received_at).getTime() >= windowStart()) : leads),
@@ -121,7 +120,7 @@ function LeadsView() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  const title = { all: "Leads", retrieved: "Retrieved leads", filtered: "Filtered leads", not_retrieved: "Not retrieved leads" }[statusParam];
+  const title = { all: "Leads", retrieved: "Retrieved leads", filtered: "Filtered leads" }[statusParam] ?? "Leads";
 
   return (
     <div className="grid gap-[22px]">
@@ -154,7 +153,7 @@ function LeadsView() {
 
       {pendingCount > 0 ? (
         <p className="m-0 text-[13px] text-muted">
-          {pendingCount} {pendingCount === 1 ? "lead is" : "leads are"} still being bought, so {pendingCount === 1 ? "it is" : "they are"} in Total leads but not yet in Retrieved or Not retrieved.
+          {pendingCount} {pendingCount === 1 ? "lead is" : "leads are"} still being bought, so {pendingCount === 1 ? "it is" : "they are"} in Total leads but not yet in Retrieved.
         </p>
       ) : null}
 
