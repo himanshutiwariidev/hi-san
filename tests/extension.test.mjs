@@ -788,7 +788,7 @@ test("daily limit: counts from yesterday are not used once the server's day has 
   assert.equal(api.decideLeadLocally(lead, { ...config({ resets_in_ms: 1 }), requested_at: undefined }, counters, now).decision, "captured", "without a request time there is nothing to measure from");
 });
 
-test("retrieval: soft throttle failure ('Please retry after some time.') schedules a fast retry and finalizes cleanly", async () => {
+test("retrieval: soft throttle failure ('Please retry after some time.') schedules one calm 1.5s retry and finalizes cleanly", async () => {
   const tab = makeTab();
   const timers = [];
   tab.window.setTimeout = (fn, ms) => {
@@ -801,15 +801,38 @@ test("retrieval: soft throttle failure ('Please retry after some time.') schedul
   const firstFailure = tab.sent.find((message) => message.type === "INDIAMART_LEAD_ENRICHMENT_FAILED");
   assert.equal(firstFailure.final, false);
   assert.match(firstFailure.error, /^buy_failed:Please retry after some time\./);
-  const retryTimer = timers.find((timer) => timer.ms >= 750 && timer.ms < 1000);
-  assert.ok(retryTimer, `expected fast ~750ms active timer, got ${JSON.stringify(timers.map((t) => t.ms))}`);
+  const retryTimer = timers.find((timer) => timer.ms >= 1500 && timer.ms < 1600);
+  assert.ok(retryTimer, `expected calm ~1500ms active timer, got ${JSON.stringify(timers.map((t) => t.ms))}`);
 
-  // Third failure finalizes cleanly instead of leaving the lead stuck pending.
+  // Second failure (after the single 1.5s retry) finalizes cleanly without burning more buy budget.
   const marker = { client_event_id: "im-ofr:70030", business_id: "biz", decision: "captured", synced_at: new Date().toISOString() };
-  await tab.api.recordEnrichmentAttempt(marker, "buy_failed:Please retry after some time.", void 0, true, [750, 2000]);
-  await tab.api.recordEnrichmentAttempt(marker, "buy_failed:Please retry after some time.", void 0, true, [750, 2000]);
+  await tab.api.recordEnrichmentAttempt(marker, "buy_failed:Please retry after some time.", void 0, true, [1500]);
   assert.equal(tab.sent.at(-1).final, true);
   assert.equal(tab.api.shouldAutoEnrichMarker(marker, Date.now() + 60_000), false);
+});
+
+test("safety: retries leave 4 buy slots per minute reserved for fresh leads", async () => {
+  const hook = loadPageHook();
+  const responses = [];
+  hook.window.addEventListener(channels.response, (event) => responses.push(JSON.parse(event.detail.split("\n")[0])));
+  for (let i = 1; i <= 8; i += 1) {
+    hook.request(channels.request, "IM_BL_BUY", { ofrid: String(800 + i), ofrtitle: "x" });
+  }
+  await settle();
+  assert.equal(hook.sent.length, 8);
+
+  // 9th request as a retry is refused cleanly to preserve the last 4 slots for fresh leads.
+  hook.request(channels.request, "IM_BL_BUY", { ofrid: "899", ofrtitle: "x" }, { retry: true });
+  await settle();
+  assert.equal(hook.sent.length, 8, "retry did not consume fresh-lead reserve");
+  assert.equal(responses.at(-1).result.error, "retry_budget_reserved");
+
+  // Fresh leads still use the remaining 4 reserved slots immediately.
+  for (let i = 9; i <= 12; i += 1) {
+    hook.request(channels.request, "IM_BL_BUY", { ofrid: String(800 + i), ofrtitle: "x" });
+  }
+  await settle();
+  assert.equal(hook.sent.length, 12);
 });
 
 test("retrieval: a push lead captured on a non-lock tab is handed off immediately to the buying tab", async () => {

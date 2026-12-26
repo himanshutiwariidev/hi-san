@@ -69,8 +69,8 @@ export function loadPageHook({ glid = "123456" } = {}) {
   }
   const context = vm.createContext({ console, URL, window, document: { cookie: "" }, CustomEvent, AbortController, setTimeout, clearTimeout });
   vm.runInContext(readBundle("page-network-hook.js"), context, { filename: "page-network-hook.js" });
-  const request = (eventName, type, payload = {}) =>
-    window.dispatchEvent(new CustomEvent(eventName, { detail: JSON.stringify({ type, requestId: `${type}-${Math.random().toString(36).slice(2)}`, payload }) }));
+  const request = (eventName, type, payload = {}, options = {}) =>
+    window.dispatchEvent(new CustomEvent(eventName, { detail: JSON.stringify({ type, requestId: `${type}-${Math.random().toString(36).slice(2)}`, payload, ...options }) }));
   return { sent, request, window };
 }
 

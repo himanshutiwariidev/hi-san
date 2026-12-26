@@ -1655,7 +1655,7 @@
   var markersByClientEventId = /* @__PURE__ */ new Map();
   var MARKER_STORAGE_KEY = "leadDecisionMarkers";
   var ENRICHMENT_RETRY_DELAYS_MS = [2e3, 1e4];
-  var SOFT_THROTTLE_RETRY_DELAYS_MS = [750, 2e3];
+  var SOFT_THROTTLE_RETRY_DELAYS_MS = [1500];
   var SOFT_THROTTLE_RETRY_PATTERN = /please\s+retry\s+after|try\s+again\s+later|temporarily\s+unavailable|\bbusy\b/i;
   var CAPTURED_API_CACHE_KEY = "capturedApiCache";
   var MAX_CAPTURED_API_CACHE = 30;
@@ -2014,7 +2014,7 @@
       return null;
     }
     const sentAt = Date.now();
-    const outcome = parseBuyResult(await bridgeRequest("IM_BL_BUY", buildBuyPayload(api, "", position)));
+    const outcome = parseBuyResult(await bridgeRequest("IM_BL_BUY", buildBuyPayload(api, "", position), { retry: receivedAt === void 0 }));
     const answeredAt = Date.now();
     const timing = buyTimingNote({ postedAtMs: api.posted_at_ms, receivedAt, firstSeenAt, queuedAt, startedAt, sentAt, answeredAt });
     const boughtEnrichment = () => ({
@@ -2318,7 +2318,7 @@
       }
     });
   }
-  function bridgeRequest(type, payload = {}) {
+  function bridgeRequest(type, payload = {}, options = {}) {
     startBridgeResponseListener();
     const requestId = `${type}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     return new Promise((resolve) => {
@@ -2330,7 +2330,8 @@
         window.clearTimeout(timer);
         resolve(result);
       });
-      window.dispatchEvent(new CustomEvent(BRIDGE_REQUEST_EVENT, { detail: encodeBridgeRequest({ type, requestId, payload }) }));
+      const request = options?.retry === true ? { type, requestId, payload, retry: true } : { type, requestId, payload };
+      window.dispatchEvent(new CustomEvent(BRIDGE_REQUEST_EVENT, { detail: encodeBridgeRequest(request) }));
     });
   }
   var pollLock;

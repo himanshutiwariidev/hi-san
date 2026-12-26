@@ -7563,12 +7563,24 @@ async function reportEnrichmentFailure(message) {
     }
   }
   const authSession = await readAuthSession();
-  if (!authSession || !message.backend_lead_id || !message.report) {
+  if (!authSession || !message.report) {
+    return;
+  }
+  let backendLeadId = message.backend_lead_id;
+  if (!backendLeadId && message.business_id && message.client_event_id) {
+    const key = `${message.business_id}:${message.client_event_id}`;
+    backendLeadId = (await outboxDb.sentKeys.get(key))?.backend_lead_id ?? null;
+    if (!backendLeadId) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      backendLeadId = (await outboxDb.sentKeys.get(key))?.backend_lead_id ?? null;
+    }
+  }
+  if (!backendLeadId) {
     return;
   }
   try {
     await fetch(
-      `${API_BASE_URL}/v1/businesses/${message.business_id}/leads/${message.backend_lead_id}/enrichment-attempts`,
+      `${API_BASE_URL}/v1/businesses/${message.business_id}/leads/${backendLeadId}/enrichment-attempts`,
       {
         method: "POST",
         headers: { authorization: `Bearer ${authSession.access_token}`, "content-type": "application/json" },

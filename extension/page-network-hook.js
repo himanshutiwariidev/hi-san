@@ -16,7 +16,7 @@
         return null;
       }
       const payload = parsed.payload && typeof parsed.payload === "object" ? parsed.payload : {};
-      return { type: parsed.type, requestId: parsed.requestId, payload };
+      return { type: parsed.type, requestId: parsed.requestId, payload, retry: parsed.retry === true };
     } catch {
       return null;
     }
@@ -92,6 +92,7 @@ ${body}`;
   // src/request-budget.ts
   var LIST_REQUESTS_PER_MINUTE = 8;
   var BUY_REQUESTS_PER_MINUTE = 12;
+  var RETRY_RESERVED_BUY_SLOTS = 4;
   var REQUEST_BUDGET_WINDOW_MS = 6e4;
   var REQUEST_BUDGET_MAX_WAIT_MS = 12e3;
   function createRequestBudget(limit, windowMs = REQUEST_BUDGET_WINDOW_MS) {
@@ -336,13 +337,16 @@ ${body}`;
   function refused(error, glid) {
     return { result: { ok: false, status: 0, retryAfterSeconds: null, durationMs: 0, error, glid }, body: "" };
   }
-  async function runBridgeRequest(type, payload) {
+  async function runBridgeRequest(type, payload, retry = false) {
     const glid = readGlid();
     if (!glid) {
       return refused("not_logged_in", glid);
     }
     const expired = type === "IM_BL_EXPIRED_FETCH" || type === "IM_BL_MARK_SHORTLIST";
     const budget = expired ? expiredBudget : type === "IM_BL_FETCH" ? listBudget : buyBudget;
+    if (type === "IM_BL_BUY" && retry && buyBudget.used >= BUY_REQUESTS_PER_MINUTE - RETRY_RESERVED_BUY_SLOTS) {
+      return refused("retry_budget_reserved", glid);
+    }
     if (!budget.tryTake().ok && !await takeBudgetSlot(budget)) {
       return refused("request_budget_exceeded", glid);
     }
@@ -392,12 +396,12 @@ ${body}`;
       if (!request || handledRequestIds.has(request.requestId)) {
         return;
       }
-      const { type, requestId, payload } = request;
+      const { type, requestId, payload, retry } = request;
       handledRequestIds.add(requestId);
       if (handledRequestIds.size > 200) {
         handledRequestIds.delete(handledRequestIds.values().next().value);
       }
-      void foldRequest(bridgeRequestKey(type, payload), () => runBridgeRequest(type, payload)).then((raw) => {
+      void foldRequest(bridgeRequestKey(type, payload), () => runBridgeRequest(type, payload, retry)).then((raw) => {
         try {
           window.dispatchEvent(new CustomEvent(BRIDGE_RESPONSE_EVENT, { detail: encodeBridgeResponse(requestId, raw.result, raw.body) }));
         } catch {
